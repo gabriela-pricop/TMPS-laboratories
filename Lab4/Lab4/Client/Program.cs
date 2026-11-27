@@ -1,14 +1,17 @@
 ﻿using Lab4.Domain.Models;
+using Lab4.Domain.Orders;
 using Lab4.Domain.Shops;
+using Lab4.Patterns.Command;
 using Lab4.Patterns.Composite;
 using Lab4.Patterns.Decorator;
 using Lab4.Patterns.Flyweight;
+using Lab4.Patterns.Observer;
+using Lab4.Patterns.Strategy;
 
 namespace Lab4.Client;
 
 class Program
 {
-    // Every topping the customer can choose. A new decorator is offered by adding one line here.
     private static readonly IReadOnlyList<(string Name, Func<IBakedItem, IIngredientTypeProvider, IBakedItem> Apply)>
         Toppings = new List<(string, Func<IBakedItem, IIngredientTypeProvider, IBakedItem>)>
         {
@@ -30,7 +33,6 @@ class Program
         RunInteractive(types, CreateShops(types));
     }
 
-    // Every shop of the bakery, all sharing one flyweight pool of ingredient types.
     private static IReadOnlyList<BakeryShop> CreateShops(IIngredientTypeProvider types) =>
         new List<BakeryShop>
         {
@@ -39,17 +41,32 @@ class Program
             new MuffinShop(types)
         };
 
-    // ------------------------------------------------------------------
-    // Interactive bakery
-    // ------------------------------------------------------------------
-
+    private static IReadOnlyList<IPricingStrategy> CreatePricingOptions() =>
+        new List<IPricingStrategy>
+        {
+            new PerGramPricing(),
+            new IngredientPricing(),
+            new GiftBoxDiscountPricing(new PerGramPricing()),
+            new GiftBoxDiscountPricing(new IngredientPricing())
+        };
+    
     private static void RunInteractive(IngredientTypeFactory types, IReadOnlyList<BakeryShop> shops)
     {
-        GiftBox order = new GiftBox("My order");
+        BakeryOrder order = new BakeryOrder(new GiftBoxDiscountPricing(new PerGramPricing()));
+
+        AllergenWarningObserver allergens = new AllergenWarningObserver();
+        StockLogger stock = new StockLogger();
+
+        order.Attach(new ReceiptPrinter());
+        order.Attach(allergens);
+        order.Attach(stock);
+
+        OrderInvoker invoker = new OrderInvoker();
 
         Console.WriteLine(new string('=', 70));
         Console.WriteLine("  Welcome to the Bakery");
         Console.WriteLine(new string('=', 70));
+        Console.WriteLine($"Price list: {order.Pricing.Name}");
 
         while (true)
         {
@@ -58,21 +75,33 @@ class Program
             Console.WriteLine("  1) Order a product");
             Console.WriteLine("  2) Make a gift box");
             Console.WriteLine("  3) View my order");
-            Console.WriteLine("  4) Run the pattern demo");
+            Console.WriteLine("  4) Change the price list");
+            Console.WriteLine("  5) Undo the last action");
+            Console.WriteLine("  6) Action log and stock report");
+            Console.WriteLine("  7) Run the pattern demo");
             Console.WriteLine("  0) Checkout and exit");
 
-            switch (ReadChoice(0, 4))
+            switch (ReadChoice(0, 7))
             {
                 case 1:
-                    OrderProduct(types, shops, order);
+                    OrderProduct(types, shops, order, invoker);
                     break;
                 case 2:
-                    OrderGiftBox(types, shops, order);
+                    OrderGiftBox(types, shops, order, invoker);
                     break;
                 case 3:
-                    ShowOrder(types, order);
+                    ShowOrder(types, order, allergens);
                     break;
                 case 4:
+                    ChangePricing(order, invoker);
+                    break;
+                case 5:
+                    UndoLast(invoker);
+                    break;
+                case 6:
+                    ShowLogAndStock(invoker, stock);
+                    break;
+                case 7:
                     RunFreshPatternDemo();
                     break;
                 case 0:
@@ -82,8 +111,11 @@ class Program
         }
     }
 
-    // Keeps returning to the shop list after each product; 0 at the shop list goes back to the main menu.
-    private static void OrderProduct(IngredientTypeFactory types, IReadOnlyList<BakeryShop> shops, GiftBox order)
+    private static void OrderProduct(
+        IngredientTypeFactory types,
+        IReadOnlyList<BakeryShop> shops,
+        BakeryOrder order,
+        OrderInvoker invoker)
     {
         while (true)
         {
@@ -94,14 +126,19 @@ class Program
                 return;
             }
 
-            order.Add(ChooseToppings(types, item, ""));
+            IBakedItem finished = ChooseToppings(types, item, "");
 
             Console.WriteLine();
+            invoker.Run(new AddProductCommand(order, finished));
             Console.WriteLine("Added to your order.");
         }
     }
 
-    private static void OrderGiftBox(IngredientTypeFactory types, IReadOnlyList<BakeryShop> shops, GiftBox order)
+    private static void OrderGiftBox(
+        IngredientTypeFactory types,
+        IReadOnlyList<BakeryShop> shops,
+        BakeryOrder order,
+        OrderInvoker invoker)
     {
         Console.WriteLine();
         string name = ReadText("Name of the gift box: ", "Gift box");
@@ -131,13 +168,11 @@ class Program
 
         Console.WriteLine($"Box closed: [{box.Name}] - {box.Items.Count} item(s), {box.TotalWeightInGrams} g");
 
-        order.Add(box);
-
         Console.WriteLine();
+        invoker.Run(new AddGiftBoxCommand(order, box));
         Console.WriteLine("Added to your order.");
     }
 
-    // Returns null when the customer goes back without choosing.
     private static IBakedItem? ChooseProduct(IReadOnlyList<BakeryShop> shops, string pad)
     {
         Console.WriteLine();
@@ -184,7 +219,6 @@ class Program
         return item;
     }
 
-    // Wraps the item in one decorator per chosen topping, in the order they are chosen.
     private static IBakedItem ChooseToppings(IIngredientTypeProvider types, IBakedItem item, string pad)
     {
         Console.WriteLine();
@@ -209,49 +243,117 @@ class Program
         }
     }
 
-    private static void ShowOrder(IngredientTypeFactory types, GiftBox order)
+    private static void ChangePricing(BakeryOrder order, OrderInvoker invoker)
+    {
+        IReadOnlyList<IPricingStrategy> options = CreatePricingOptions();
+
+        Console.WriteLine();
+        Console.WriteLine($"Current price list: {order.Pricing.Name}");
+        Console.WriteLine("Price lists:");
+
+        for (int i = 0; i < options.Count; i++)
+        {
+            Console.WriteLine($"  {i + 1}) {options[i].Name}");
+        }
+
+        Console.WriteLine("  0) Back");
+
+        int choice = ReadChoice(0, options.Count);
+
+        if (choice == 0)
+        {
+            return;
+        }
+
+        Console.WriteLine();
+        invoker.Run(new ChangePricingCommand(order, options[choice - 1]));
+    }
+
+    private static void UndoLast(OrderInvoker invoker)
     {
         Console.WriteLine();
 
-        if (order.Items.Count == 0)
+        if (!invoker.CanUndo)
+        {
+            Console.WriteLine("There is nothing to undo.");
+            return;
+        }
+
+        string? undone = invoker.UndoLast();
+        Console.WriteLine($"Undone: {undone}");
+    }
+
+    private static void ShowLogAndStock(OrderInvoker invoker, StockLogger stock)
+    {
+        Console.WriteLine();
+        Console.WriteLine("Actions so far:");
+
+        if (invoker.Log.Count == 0)
+        {
+            Console.WriteLine("  none");
+        }
+        else
+        {
+            for (int i = 0; i < invoker.Log.Count; i++)
+            {
+                Console.WriteLine($"  {i + 1}. {invoker.Log[i]}");
+            }
+        }
+
+        Console.WriteLine();
+        Console.WriteLine("Taken from stock:");
+        Console.Write(stock.Report());
+    }
+
+    private static void ShowOrder(
+        IngredientTypeFactory types,
+        BakeryOrder order,
+        AllergenWarningObserver allergens)
+    {
+        Console.WriteLine();
+
+        if (order.IsEmpty)
         {
             Console.WriteLine("Your order is empty.");
             return;
         }
 
-        Console.Write(order.Describe(0));
+        Console.Write(order.Describe());
         Console.WriteLine();
 
-        IEnumerable<string> allergens = order.Ingredients
-            .Select(ingredient => ingredient.Type)
-            .Where(type => type.HasAllergen)
-            .Select(type => type.Allergen)
-            .Distinct()
-            .OrderBy(allergen => allergen);
+        Console.WriteLine($"Price list        : {order.Pricing.Name}");
 
+        foreach (IBakedItem item in order.Items)
+        {
+            Console.WriteLine($"  {item.Name,-45} {order.Pricing.PriceOf(item),8:0.00} lei");
+        }
+
+        Console.WriteLine();
         Console.WriteLine($"Total weight      : {order.TotalWeightInGrams} g");
         Console.WriteLine($"Total calories    : {Math.Round(order.TotalCalories)} kcal");
-        Console.WriteLine($"Allergens         : {string.Join(", ", allergens)}");
-        Console.WriteLine($"Ingredient entries: {order.Ingredients.Count}");
+        Console.WriteLine($"Allergens         : {string.Join(", ", allergens.Announced)}");
+        Console.WriteLine($"Ingredient entries: {order.Contents.Ingredients.Count}");
         Console.WriteLine($"Shared types      : {types.PooledTypeCount}");
+        Console.WriteLine($"Total price       : {order.Total:0.00} lei");
     }
 
-    private static void Checkout(GiftBox order)
+    private static void Checkout(BakeryOrder order)
     {
         Console.WriteLine();
 
-        if (order.Items.Count == 0)
+        if (order.IsEmpty)
         {
             Console.WriteLine("Nothing ordered. Goodbye!");
             return;
         }
 
+        order.Checkout();
+
         Console.WriteLine(
             $"Thank you! Your order of {order.Items.Count} item(s), "
-            + $"{order.TotalWeightInGrams} g, is ready.");
+            + $"{order.TotalWeightInGrams} g, {order.Total:0.00} lei, is ready.");
     }
 
-    // Keeps asking until a number in [min, max] is typed. End of input counts as 0 (back / exit).
     private static int ReadChoice(int min, int max, string pad = "")
     {
         while (true)
@@ -281,11 +383,6 @@ class Program
         return string.IsNullOrWhiteSpace(line) ? fallback : line.Trim();
     }
 
-    // ------------------------------------------------------------------
-    // Scripted pattern demo (option 4, or: dotnet run -- --demo)
-    // ------------------------------------------------------------------
-
-    // Runs the demo on a new pool and new shops, so its numbers do not depend on what was ordered.
     private static void RunFreshPatternDemo()
     {
         IngredientTypeFactory types = new IngredientTypeFactory();
@@ -295,136 +392,144 @@ class Program
 
     private static void RunPatternDemo(IngredientTypeFactory types, IReadOnlyList<BakeryShop> shops)
     {
-        Section("1. Flyweight - one ingredient type shared by every recipe");
-        DemonstrateFlyweight(types, shops);
+        Section("1. Strategy - the same item priced by every price list");
+        DemonstrateStrategy(types, shops);
 
-        Section("2. Decorator - toppings added at run time, in any order");
-        DemonstrateDecorator(types, shops);
+        Section("2. Observer - one order change, three listeners react");
+        DemonstrateObserver(shops);
 
-        Section("3. Composite - a box of items behaves like a single item");
-        DemonstrateComposite(shops);
+        Section("3. Command - actions are objects, so they can be undone");
+        DemonstrateCommand(types, shops);
 
-        Section("4. All three patterns on one order");
-        DemonstrateCombinedOrder(types, shops);
+        Section("4. All three behavioural patterns on one order");
+        DemonstrateCombined(types, shops);
     }
 
-    private static void DemonstrateFlyweight(IngredientTypeFactory types, IReadOnlyList<BakeryShop> shops)
-    {
-        List<IBakedItem> everything = new List<IBakedItem>();
-
-        for (int shop = 1; shop <= shops.Count; shop++)
-        {
-            for (int product = 1; product <= shops[shop - 1].Menu.Count; product++)
-            {
-                everything.Add(shops[shop - 1].Order(product));
-            }
-        }
-
-        int ingredientEntries = everything.Sum(item => item.Ingredients.Count);
-
-        Console.WriteLine($"Products built          : {everything.Count}");
-        Console.WriteLine($"Ingredient entries      : {ingredientEntries}");
-        Console.WriteLine($"Distinct shared types   : {types.PooledTypeCount}");
-        Console.WriteLine();
-
-        IngredientType flourInCookie = everything[0]
-            .Ingredients.First(i => i.Type.Name == "All-purpose flour").Type;
-        IngredientType flourInMuffin = everything[4]
-            .Ingredients.First(i => i.Type.Name == "All-purpose flour").Type;
-
-        Console.WriteLine(
-            "The flour of the chocolate chip cookie and the flour of the blueberry muffin");
-        Console.WriteLine(
-            $"are the same object: {ReferenceEquals(flourInCookie, flourInMuffin)}");
-        Console.WriteLine();
-
-        Console.WriteLine("Allergens declared once per type and read by every recipe:");
-
-        foreach (IngredientType type in types.PooledTypes
-                     .Where(t => t.HasAllergen)
-                     .OrderBy(t => t.Name))
-        {
-            Console.WriteLine($"  - {type.Name}: {type.Allergen}");
-        }
-    }
-
-    private static void DemonstrateDecorator(IngredientTypeFactory types, IReadOnlyList<BakeryShop> shops)
-    {
-        IBakedItem plain = shops[0].Order(1);
-
-        IBakedItem salted = new SeaSaltTopping(plain, types);
-        IBakedItem saltedAndDrizzled = new ChocolateDrizzle(salted, types);
-
-        Console.WriteLine($"{plain.Name}");
-        Console.WriteLine($"  {plain.TotalWeightInGrams} g");
-        Console.WriteLine($"{salted.Name}");
-        Console.WriteLine($"  {salted.TotalWeightInGrams} g");
-        Console.WriteLine($"{saltedAndDrizzled.Name}");
-        Console.WriteLine($"  {saltedAndDrizzled.TotalWeightInGrams} g");
-        Console.WriteLine();
-
-        IBakedItem otherOrder = new SeaSaltTopping(
-            new ChocolateDrizzle(shops[0].Order(1), types),
-            types);
-
-        Console.WriteLine("The same two toppings applied in the opposite order:");
-        Console.WriteLine($"  {otherOrder.Name}");
-        Console.WriteLine($"  {otherOrder.TotalWeightInGrams} g");
-        Console.WriteLine();
-
-        Console.WriteLine("Full ingredient list of the decorated cookie:");
-        Console.Write(saltedAndDrizzled.Describe(1));
-        Console.WriteLine();
-        Console.WriteLine($"No new ingredient types were created: pool is still "
-                          + $"{types.PooledTypeCount} types.");
-    }
-
-    private static void DemonstrateComposite(IReadOnlyList<BakeryShop> shops)
-    {
-        GiftBox cookieBox = new GiftBox("Cookie selection");
-        cookieBox.Add(shops[0].Order(1));
-        cookieBox.Add(shops[0].Order(2));
-
-        GiftBox hamper = new GiftBox("Weekend hamper");
-        hamper.Add(cookieBox);
-        hamper.Add(shops[1].Order(2));
-        hamper.Add(shops[2].Order(1));
-
-        Console.Write(hamper.Describe(0));
-        Console.WriteLine();
-
-        IBakedItem asItem = hamper;
-
-        Console.WriteLine("Read through the component interface, a box answers like a product:");
-        Console.WriteLine($"  Name            : {asItem.Name}");
-        Console.WriteLine($"  Total weight    : {asItem.TotalWeightInGrams} g");
-        Console.WriteLine($"  Ingredient count: {asItem.Ingredients.Count}");
-        Console.WriteLine($"  Total calories  : {Math.Round(asItem.TotalCalories)} kcal");
-    }
-
-    private static void DemonstrateCombinedOrder(IngredientTypeFactory types, IReadOnlyList<BakeryShop> shops)
+    private static void DemonstrateStrategy(IngredientTypeFactory types, IReadOnlyList<BakeryShop> shops)
     {
         IBakedItem cookie = new ChocolateDrizzle(
             new SeaSaltTopping(shops[0].Order(1), types),
             types);
 
-        IBakedItem muffin = new WalnutCoating(shops[2].Order(1), types);
+        GiftBox box = new GiftBox("Weekend hamper");
+        box.Add(shops[0].Order(2));
+        box.Add(shops[1].Order(1));
+        box.Add(shops[2].Order(1));
 
-        GiftBox box = new GiftBox("Gift box for two");
-        box.Add(cookie);
-        box.Add(muffin);
-
-        IBakedItem wrappedBox = new ChocolateDrizzle(box, types);
-
-        Console.Write(wrappedBox.Describe(0));
+        Console.WriteLine($"Item A: {cookie.Name} ({cookie.TotalWeightInGrams} g, "
+                          + $"{cookie.Ingredients.Count} ingredient entries)");
+        Console.WriteLine($"Item B: [{box.Name}] ({box.Items.Count} items, {box.TotalWeightInGrams} g)");
         Console.WriteLine();
-        Console.WriteLine($"Order name  : {wrappedBox.Name}");
-        Console.WriteLine($"Total weight: {wrappedBox.TotalWeightInGrams} g");
-        Console.WriteLine($"Shared types: {types.PooledTypeCount}");
+
+        foreach (IPricingStrategy pricing in CreatePricingOptions())
+        {
+            Console.WriteLine($"{pricing.Name}");
+            Console.WriteLine($"    A: {pricing.PriceOf(cookie),8:0.00} lei");
+            Console.WriteLine($"    B: {pricing.PriceOf(box),8:0.00} lei");
+        }
+
         Console.WriteLine();
-        Console.WriteLine("The order passed through the factory method of the shop,");
-        Console.WriteLine("the builder and its director, the abstract factory of the ingredients,");
-        Console.WriteLine("the flyweight pool, three decorators and one composite box.");
+        Console.WriteLine("The items never changed. Only the strategy did.");
+    }
+
+    private static void DemonstrateObserver(IReadOnlyList<BakeryShop> shops)
+    {
+        BakeryOrder order = new BakeryOrder(new PerGramPricing());
+
+        ReceiptPrinter receipt = new ReceiptPrinter();
+        AllergenWarningObserver allergens = new AllergenWarningObserver();
+        StockLogger stock = new StockLogger();
+
+        order.Attach(receipt);
+        order.Attach(allergens);
+        order.Attach(stock);
+
+        Console.WriteLine("Three observers attached. Adding two products:");
+        Console.WriteLine();
+
+        order.Add(shops[0].Order(1));
+        order.Add(shops[2].Order(2));
+
+        Console.WriteLine();
+        Console.WriteLine($"Allergens collected: {string.Join(", ", allergens.Announced)}");
+        Console.WriteLine("Stock report:");
+        Console.Write(stock.Report());
+
+        Console.WriteLine();
+        Console.WriteLine("Detaching the receipt printer, then adding one more product:");
+        Console.WriteLine();
+
+        order.Detach(receipt);
+        order.Add(shops[1].Order(1));
+
+        Console.WriteLine();
+        Console.WriteLine("No receipt line above: the subject does not know who listens.");
+        Console.WriteLine($"Order still priced at {order.Total:0.00} lei.");
+    }
+
+    private static void DemonstrateCommand(IngredientTypeFactory types, IReadOnlyList<BakeryShop> shops)
+    {
+        BakeryOrder order = new BakeryOrder(new PerGramPricing());
+        OrderInvoker invoker = new OrderInvoker();
+
+        GiftBox box = new GiftBox("Office box");
+        box.Add(shops[0].Order(1));
+        box.Add(shops[0].Order(2));
+        box.Add(shops[2].Order(1));
+
+        invoker.Run(new AddProductCommand(order, new WalnutCoating(shops[2].Order(2), types)));
+        invoker.Run(new AddGiftBoxCommand(order, box));
+
+        Console.WriteLine($"After two commands: {order.Items.Count} line(s), {order.Total:0.00} lei");
+        Console.WriteLine();
+
+        Console.WriteLine($"Undone: {invoker.UndoLast()}");
+        Console.WriteLine($"After undo        : {order.Items.Count} line(s), {order.Total:0.00} lei");
+        Console.WriteLine($"Undone: {invoker.UndoLast()}");
+        Console.WriteLine($"After undo        : {order.Items.Count} line(s), {order.Total:0.00} lei");
+        Console.WriteLine($"Nothing left to undo: {invoker.UndoLast() == null}");
+
+        Console.WriteLine();
+        Console.WriteLine("Action log:");
+
+        foreach (string entry in invoker.Log)
+        {
+            Console.WriteLine($"  {entry}");
+        }
+    }
+
+    private static void DemonstrateCombined(IngredientTypeFactory types, IReadOnlyList<BakeryShop> shops)
+    {
+        BakeryOrder order = new BakeryOrder(new PerGramPricing());
+        OrderInvoker invoker = new OrderInvoker();
+
+        order.Attach(new ReceiptPrinter());
+        order.Attach(new AllergenWarningObserver());
+
+        GiftBox box = new GiftBox("Gift box for three");
+        box.Add(new SeaSaltTopping(shops[0].Order(1), types));
+        box.Add(new ChocolateDrizzle(shops[1].Order(1), types));
+        box.Add(shops[2].Order(1));
+
+        invoker.Run(new AddGiftBoxCommand(order, box));
+        invoker.Run(new ChangePricingCommand(order, new GiftBoxDiscountPricing(new IngredientPricing())));
+
+        Console.WriteLine();
+        Console.WriteLine($"Priced with: {order.Pricing.Name}");
+        Console.WriteLine($"Order total: {order.Total:0.00} lei");
+        Console.WriteLine();
+
+        Console.WriteLine($"Undone: {invoker.UndoLast()}");
+        Console.WriteLine($"Back to    : {order.Pricing.Name}");
+        Console.WriteLine($"Order total: {order.Total:0.00} lei");
+        Console.WriteLine();
+
+        Console.Write(order.Describe());
+        Console.WriteLine();
+        Console.WriteLine("The order passed through the factory method of the shop, the builder and");
+        Console.WriteLine("its director, the abstract factory of the ingredients, the flyweight pool,");
+        Console.WriteLine("the decorators and the composite box, and was then driven by commands,");
+        Console.WriteLine("priced by a strategy and reported by observers.");
     }
 
     private static void Section(string title)
