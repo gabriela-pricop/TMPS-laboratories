@@ -3,7 +3,6 @@ using Lab4.Domain.Models;
 
 namespace Lab4.Patterns.Observer;
 
-// Concrete observer: keeps the grams taken out of the store room.
 public class StockLogger : IOrderObserver
 {
     private readonly Dictionary<string, double> usedGrams =

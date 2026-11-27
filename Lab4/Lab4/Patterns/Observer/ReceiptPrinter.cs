@@ -1,6 +1,4 @@
-﻿using Lab4.Patterns.Observer;
-
-namespace Lab3.Patterns.Observer;
+﻿namespace Lab4.Patterns.Observer;
 
 public class ReceiptPrinter : IOrderObserver
 {
