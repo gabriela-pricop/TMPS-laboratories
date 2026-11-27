@@ -5,8 +5,6 @@ using Lab4.Patterns.Strategy;
 
 namespace Lab4.Domain.Orders;
 
-// The single meeting point of the three behavioural patterns:
-// receiver of the commands, subject of the observers, context of the strategy.
 public class BakeryOrder : IOrderPublisher
 {
     private readonly List<IOrderObserver> observers = new List<IOrderObserver>();
@@ -37,8 +35,6 @@ public class BakeryOrder : IOrderPublisher
 
     public double TotalCalories => contents.TotalCalories;
 
-    // Every line of the order is priced by the current strategy, so a gift box
-    // is seen as a box and can earn its discount.
     public decimal Total =>
         Items.Aggregate(0m, (sum, item) => sum + Pricing.PriceOf(item));
 
@@ -75,8 +71,6 @@ public class BakeryOrder : IOrderPublisher
         return true;
     }
 
-    // Returns the strategy that was replaced, which is what the undo of a
-    // command needs to put things back.
     public IPricingStrategy UsePricing(IPricingStrategy pricing)
     {
         ArgumentNullException.ThrowIfNull(pricing);
